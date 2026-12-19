@@ -49,3 +49,10 @@ void can_drv_get_device_state(const struct can_channel *channel, struct gs_devic
 void can_drv_handle_state_change(const struct can_channel *channel, struct gs_host_frame *frame);
 
 void can_drv_handle_bus_off_recovery(struct can_channel *channel);
+
+#ifdef CONFIG_ISOTP
+bool can_drv_is_tx_idle(const struct can_channel *channel);
+void can_drv_abort_tx(struct can_channel *channel);
+void can_drv_set_isotp_filter(struct can_channel *channel, uint32_t rx_id, bool is_extended);
+void can_drv_restore_filter(const struct can_channel *channel);
+#endif

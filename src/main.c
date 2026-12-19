@@ -94,6 +94,18 @@ int main(void)
 	}
 
 	while (1) {
+#ifdef CONFIG_ISOTP
+		if (hGS_CAN.isotp.enabled) {
+			gs_isotp_poll(&hGS_CAN, &hUSB);
+			for (unsigned int i = 0; i < ARRAY_SIZE(hGS_CAN.channels); i++) {
+				led_update(&hGS_CAN.channels[i].leds);
+			}
+			if (USBD_GS_CAN_DfuDetachRequested(&hUSB)) {
+				dfu_run_bootloader();
+			}
+			continue;
+		}
+#endif
 		for (unsigned int i = 0; i < ARRAY_SIZE(hGS_CAN.channels); i++) {
 			can_data_t *channel = &hGS_CAN.channels[i];
 

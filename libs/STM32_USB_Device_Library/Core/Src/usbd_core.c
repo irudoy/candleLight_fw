@@ -320,7 +320,11 @@ USBD_StatusTypeDef USBD_LL_DataOutStage(USBD_HandleTypeDef *pdev,
         if ((pdev->pClass->EP0_RxReady != NULL) &&
             (pdev->dev_state == USBD_STATE_CONFIGURED))
         {
-          pdev->pClass->EP0_RxReady(pdev);
+          if (pdev->pClass->EP0_RxReady(pdev) != USBD_OK)
+          {
+            USBD_CtlError(pdev, &pdev->request);
+            return USBD_FAIL;
+          }
         }
         USBD_CtlSendStatus(pdev);
       }

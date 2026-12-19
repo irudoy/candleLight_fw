@@ -33,6 +33,9 @@
 #include "config.h"
 #include "dfu.h"
 #include "gs_usb.h"
+#ifdef CONFIG_ISOTP
+#include "gs_isotp.h"
+#endif
 #include "list.h"
 #include "usbd_def.h"
 
@@ -73,12 +76,15 @@ struct gs_host_frame_object {
 	};
 };
 
-typedef struct {
+typedef struct usbd_gs_can_handle {
 	union ep0 {
 		struct_group_tagged(ep0_data, data, union {
 			// Device -> Host
 			struct dfu_status dfu_status;
 			struct gs_device_state state;
+#ifdef CONFIG_ISOTP
+			struct gs_isotp_info isotp_info;
+#endif
 
 			// Host -> Device
 			const struct gs_host_config config;
@@ -86,6 +92,10 @@ typedef struct {
 			const struct gs_device_mode mode;
 			const struct gs_identify_mode identify_mode;
 			const struct gs_device_filter filter;
+#ifdef CONFIG_ISOTP
+			const struct gs_isotp_config isotp_config;
+			const struct gs_isotp_reset isotp_reset;
+#endif
 
 			// Device <-> Host
 			struct gs_device_termination_state term_state;
@@ -108,8 +118,14 @@ typedef struct {
 
 	struct gs_host_frame_object msgbuf[CAN_QUEUE_SIZE];
 
+#ifdef CONFIG_ISOTP
+	struct gs_isotp_state isotp;
+#endif
+
 	bool dfu_detach_requested;
 } USBD_GS_CAN_HandleTypeDef __attribute__ ((aligned (4)));
+
+void usbd_gs_can_rearm_rx(USBD_HandleTypeDef *pdev);
 
 void usbd_gs_can_purge_from_host_list_by_channel(USBD_GS_CAN_HandleTypeDef *hcan,
 												 struct can_channel *channel);

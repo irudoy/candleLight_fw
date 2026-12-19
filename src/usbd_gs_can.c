@@ -302,6 +302,9 @@ static uint8_t USBD_GS_CAN_DeInit(USBD_HandleTypeDef *pdev, uint8_t __maybe_unus
 {
 	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
 
+#ifdef CONFIG_ISOTP
+	gs_isotp_disable(hcan, NULL, NULL);
+#endif
 	usbd_gs_can_purge_to_host_buf(hcan);
 	is_usb_suspend_cb = false;
 
@@ -369,7 +372,11 @@ static uint8_t USBD_GS_CAN_Config_Request(USBD_HandleTypeDef *pdev, USBD_SetupRe
 	 *
 	 */
 	if (!(req->bRequest == GS_USB_BREQ_HOST_FORMAT ||
-		  req->bRequest == GS_USB_BREQ_DEVICE_CONFIG)) {
+		  req->bRequest == GS_USB_BREQ_DEVICE_CONFIG
+#ifdef CONFIG_ISOTP
+		  || req->bRequest == GS_USB_BREQ_ISOTP_INFO
+#endif
+		  )) {
 		channel = USBD_GS_CAN_GetChannel(hcan, req->wValue);
 		if (!channel) {
 			goto out_fail;
@@ -471,6 +478,28 @@ static uint8_t USBD_GS_CAN_Config_Request(USBD_HandleTypeDef *pdev, USBD_SetupRe
 		case GS_USB_BREQ_BUS_OFF_RECOVERY:
 			len = 0;
 			break;
+#ifdef CONFIG_ISOTP
+		case GS_USB_BREQ_ISOTP_INFO:
+			if ((req->bmRequest & 0x80U) == 0U) {
+				goto out_fail;
+			}
+			gs_isotp_fill_info(&hcan->isotp, &ep0->isotp_info);
+			src = &ep0->isotp_info;
+			len = sizeof(ep0->isotp_info);
+			break;
+		case GS_USB_BREQ_ISOTP_CONFIG:
+			if ((req->bmRequest & 0x80U) != 0U) {
+				goto out_fail;
+			}
+			len = sizeof(ep0->isotp_config);
+			break;
+		case GS_USB_BREQ_ISOTP_RESET:
+			if ((req->bmRequest & 0x80U) != 0U) {
+				goto out_fail;
+			}
+			len = sizeof(ep0->isotp_reset);
+			break;
+#endif
 		default:
 			goto out_fail;
 	}
@@ -489,6 +518,10 @@ static uint8_t USBD_GS_CAN_Config_Request(USBD_HandleTypeDef *pdev, USBD_SetupRe
 		case GS_USB_BREQ_SET_FILTER:
 		case GS_USB_BREQ_SET_TDC:
 		case GS_USB_BREQ_BUS_OFF_RECOVERY:
+#ifdef CONFIG_ISOTP
+		case GS_USB_BREQ_ISOTP_CONFIG:
+		case GS_USB_BREQ_ISOTP_RESET:
+#endif
 			if (req->wLength > sizeof(*ep0)) {
 				goto out_fail;
 			}
@@ -507,6 +540,9 @@ static uint8_t USBD_GS_CAN_Config_Request(USBD_HandleTypeDef *pdev, USBD_SetupRe
 		case GS_USB_BREQ_GET_FILTER:
 		case GS_USB_BREQ_GET_TDC_CONST:
 		case GS_USB_BREQ_GET_TDC:
+#ifdef CONFIG_ISOTP
+		case GS_USB_BREQ_ISOTP_INFO:
+#endif
 			USBD_CtlSendData(pdev, (uint8_t *)src, len);
 			break;
 		default:
@@ -631,6 +667,9 @@ static uint8_t USBD_GS_CAN_EP0_RxReady(USBD_HandleTypeDef *pdev) {
 		case GS_USB_BREQ_MODE: {
 			const struct gs_device_mode *mode = &ep0->mode;
 
+#ifdef CONFIG_ISOTP
+			gs_isotp_disable(hcan, pdev, channel);
+#endif
 			if (mode->mode == GS_CAN_MODE_RESET) {
 				can_disable(hcan, channel);
 			} else if (mode->mode == GS_CAN_MODE_START) {
@@ -692,6 +731,16 @@ static uint8_t USBD_GS_CAN_EP0_RxReady(USBD_HandleTypeDef *pdev) {
 			can_schedule_bus_off_recovery(channel, 0);
 			break;
 
+#ifdef CONFIG_ISOTP
+		case GS_USB_BREQ_ISOTP_CONFIG:
+			if (!gs_isotp_configure(hcan, pdev, channel, &ep0->isotp_config))
+				goto out_fail;
+			break;
+		case GS_USB_BREQ_ISOTP_RESET:
+			gs_isotp_request_reset(&hcan->isotp);
+			break;
+#endif
+
 		default:
 			break;
 	}
@@ -700,6 +749,7 @@ static uint8_t USBD_GS_CAN_EP0_RxReady(USBD_HandleTypeDef *pdev) {
 	return USBD_OK;
 
 out_fail:
+	req->bRequest = 0xFF;
 	return USBD_FAIL;
 }
 
@@ -707,9 +757,17 @@ static uint8_t USBD_GS_CAN_DataIn(USBD_HandleTypeDef *pdev, uint8_t __maybe_unus
 {
 	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
 
+#ifdef CONFIG_ISOTP
+	if (gs_isotp_usb_data_in(hcan, pdev)) {
+		return USBD_OK;
+	}
+#endif
+
 	bool was_irq_enabled = disable_irq();
-	list_add_tail(&hcan->to_host_buf->list, &hcan->list_frame_pool);
-	hcan->to_host_buf = NULL;
+	if (hcan->to_host_buf) {
+		list_add_tail(&hcan->to_host_buf->list, &hcan->list_frame_pool);
+		hcan->to_host_buf = NULL;
+	}
 	restore_irq(was_irq_enabled);
 
 	return USBD_OK;
@@ -748,6 +806,12 @@ static bool USBD_GS_Prefill_RX_Buffers(USBD_GS_CAN_HandleTypeDef *hcan)
 static uint8_t USBD_GS_CAN_DataOut(USBD_HandleTypeDef *pdev, uint8_t epnum) {
 	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
 	can_data_t *channel;
+
+#ifdef CONFIG_ISOTP
+	if (gs_isotp_usb_data_out(hcan, pdev, epnum)) {
+		return USBD_OK;
+	}
+#endif
 
 	/* If we do not have a valid incoming frame pointer, something broke. */
 	assert_basic(hcan->from_host_buf[0]);
@@ -905,11 +969,31 @@ bool USBD_GS_CAN_CustomInterfaceRequest(USBD_HandleTypeDef *pdev, USBD_SetupReqT
 	return USBD_GS_CAN_CustomDeviceRequest(pdev, req);
 }
 
+void usbd_gs_can_rearm_rx(USBD_HandleTypeDef *pdev)
+{
+	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
+
+	USBD_GS_Prefill_RX_Buffers(hcan);
+	for (unsigned int i = 0; i < ARRAY_SIZE(hcan->from_host_buf); i++) {
+		if (!hcan->from_host_buf[i]) {
+			return;
+		}
+	}
+	USBD_GS_CAN_PrepareReceive(pdev);
+}
+
 void USBD_GS_CAN_ReceiveFromHost(USBD_HandleTypeDef *pdev)
 {
 	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
 
 	bool was_irq_enabled = disable_irq();
+
+#ifdef CONFIG_ISOTP
+	if (hcan->isotp.enabled) {
+		restore_irq(was_irq_enabled);
+		return;
+	}
+#endif
 
 	// Reserve the multiple RX buffers we need to ensure no frame loss
 	// with OUT endpoint double-buffering before (re)starting the RX. */
@@ -986,6 +1070,12 @@ void USBD_GS_CAN_SendToHost(USBD_HandleTypeDef *pdev)
 	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
 
 	bool was_irq_enabled = disable_irq();
+#ifdef CONFIG_ISOTP
+	if (hcan->isotp.enabled) {
+		restore_irq(was_irq_enabled);
+		return;
+	}
+#endif
 	if (hcan->to_host_buf) {
 		restore_irq(was_irq_enabled);
 		return;
@@ -1000,21 +1090,9 @@ void USBD_GS_CAN_SendToHost(USBD_HandleTypeDef *pdev)
 	}
 
 	list_del(&hcan->to_host_buf->list);
-	restore_irq(was_irq_enabled);
 
 	uint8_t result = USBD_GS_CAN_SendFrame(pdev, hcan->to_host_buf);
-	if (result == USBD_OK)
-		return;
-
-	/*
-	 * If USBD_GS_CAN_SendFrame() fails, it will be due to a USB suspend event
-	 * (is_usb_suspend_cb == true).
-	 * For now the firmware shuts down the CAN interface during suspend and
-	 * hcan->to_host_buf is pruged by usbd_gs_can_purge_to_host_buf() during
-	 * USBD_GS_CAN_DeInit().
-	 */
-	was_irq_enabled = disable_irq();
-	if (hcan->to_host_buf) {
+	if (result != USBD_OK && hcan->to_host_buf) {
 		list_add_tail(&hcan->to_host_buf->list, &hcan->list_frame_pool);
 		hcan->to_host_buf = NULL;
 	}
@@ -1034,6 +1112,9 @@ void USBD_GS_CAN_SuspendCallback(USBD_HandleTypeDef *pdev)
 	// Disable CAN and go off bus on USB suspend
 	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
 
+#ifdef CONFIG_ISOTP
+	gs_isotp_disable(hcan, pdev, NULL);
+#endif
 	for (unsigned int i = 0; i < ARRAY_SIZE(hcan->channels); i++) {
 		can_data_t *channel = &hcan->channels[i];
 

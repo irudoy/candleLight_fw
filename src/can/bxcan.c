@@ -388,3 +388,48 @@ void can_drv_handle_bus_off_recovery(struct can_channel *channel)
 	can_drv_disable(channel);
 	can_drv_enable(channel);
 }
+
+#ifdef CONFIG_ISOTP
+bool can_drv_is_tx_idle(const struct can_channel *channel)
+{
+	const uint32_t all_empty = CAN_TSR_TME0 | CAN_TSR_TME1 | CAN_TSR_TME2;
+
+	return (channel->instance->TSR & all_empty) == all_empty;
+}
+
+void can_drv_abort_tx(struct can_channel *channel)
+{
+	channel->instance->TSR = CAN_TSR_ABRQ0 | CAN_TSR_ABRQ1 | CAN_TSR_ABRQ2;
+}
+
+void can_drv_set_isotp_filter(struct can_channel *channel, uint32_t rx_id, bool is_extended)
+{
+	CAN_TypeDef *can = channel->instance;
+	uint32_t fr1;
+	uint32_t fr2;
+
+	if (is_extended) {
+		fr1 = ((rx_id & 0x1FFFFFFFU) << 3) | CAN_RI0R_IDE;
+		fr2 = (0x1FFFFFFFU << 3) | CAN_RI0R_IDE | CAN_RI0R_RTR;
+	} else {
+		fr1 = (rx_id & 0x7FFU) << 21;
+		fr2 = (0x7FFU << 21) | CAN_RI0R_IDE | CAN_RI0R_RTR;
+	}
+
+	can->FMR |= CAN_FMR_FINIT;
+	can->FMR &= ~CAN_FMR_CAN2SB;
+	can->FA1R = 0x0U;
+	can->FS1R = 0x1U;
+	can->FM1R = 0x0U;
+	can->FFA1R = 0x0U;
+	can->sFilterRegister[0].FR1 = fr1;
+	can->sFilterRegister[0].FR2 = fr2;
+	can->FA1R = 0x1U;
+	can->FMR &= ~CAN_FMR_FINIT;
+}
+
+void can_drv_restore_filter(const struct can_channel *channel)
+{
+	can_apply_filter(channel);
+}
+#endif

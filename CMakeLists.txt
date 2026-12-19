@@ -331,6 +331,15 @@ populate_ldscript(CPU_FAMILY STM32F042X6
 	HEAP_SIZE 0k
 )
 
+populate_ldscript(CPU_FAMILY STM32F072X8
+	FLASH_START 0x08000000
+	FLASH_SIZE 64k
+	RAM_START 0x20000000
+	RAM_SIZE 16k
+	STACK_SIZE 2k
+	HEAP_SIZE 0k
+)
+
 populate_ldscript(CPU_FAMILY STM32F072XB
 	FLASH_START 0x08000000
 	FLASH_SIZE 128k
@@ -389,13 +398,26 @@ function(add_f042_target TGTNAME)
 	target_link_libraries(${TGTNAME}_fw PRIVATE STM32_HAL_STM32F042x6 STM32_USB_Device_Library_STM32F042x6)
 endfunction()
 
-function(add_f072_target TGTNAME)
-	add_target_common(${TGTNAME} STM32F072XB)
+function(add_f072_c8_target TGTNAME)
+	add_target_common(${TGTNAME} STM32F072X8)
 	target_compile_options(${TGTNAME}_fw BEFORE PRIVATE ${CPUFLAGS_F0})
-	target_compile_definitions(${TGTNAME}_fw PRIVATE BOARD_${TGTNAME} STM32F0 CONFIG_BXCAN)
+	target_compile_definitions(${TGTNAME}_fw PRIVATE BOARD_${TGTNAME} STM32F0 CONFIG_BXCAN CONFIG_ISOTP)
 	target_sources(${TGTNAME}_fw PRIVATE "src/boards/legacy.c")
 	target_sources(${TGTNAME}_fw PRIVATE "src/can/bxcan.c")
 	target_sources(${TGTNAME}_fw PRIVATE "src/device/device_f0.c")
+	target_sources(${TGTNAME}_fw PRIVATE "src/isotp_engine.c" "src/gs_isotp.c")
+	target_link_options(${TGTNAME}_fw BEFORE PRIVATE ${CPUFLAGS_F0})
+	target_link_libraries(${TGTNAME}_fw PRIVATE STM32_HAL_STM32F072xB STM32_USB_Device_Library_STM32F072xB)
+endfunction()
+
+function(add_f072_target TGTNAME)
+	add_target_common(${TGTNAME} STM32F072XB)
+	target_compile_options(${TGTNAME}_fw BEFORE PRIVATE ${CPUFLAGS_F0})
+	target_compile_definitions(${TGTNAME}_fw PRIVATE BOARD_${TGTNAME} STM32F0 CONFIG_BXCAN CONFIG_ISOTP)
+	target_sources(${TGTNAME}_fw PRIVATE "src/boards/legacy.c")
+	target_sources(${TGTNAME}_fw PRIVATE "src/can/bxcan.c")
+	target_sources(${TGTNAME}_fw PRIVATE "src/device/device_f0.c")
+	target_sources(${TGTNAME}_fw PRIVATE "src/isotp_engine.c" "src/gs_isotp.c")
 	target_link_options(${TGTNAME}_fw BEFORE PRIVATE ${CPUFLAGS_F0})
 	target_link_libraries(${TGTNAME}_fw PRIVATE STM32_HAL_STM32F072xB STM32_USB_Device_Library_STM32F072xB)
 endfunction()
@@ -432,6 +454,9 @@ set(TGTF042_LIST
 	"falcan"
 	"usb2can"
 )
+set(TGTF072_C8_LIST
+	"canable_f072"
+)
 set(TGTF072_LIST
 	"CANable_MKS"
 	"CONVERTDEVICE_xCAN"
@@ -453,6 +478,13 @@ foreach (TGTNAME IN LISTS TGTF042_LIST)
 	option(BUILD_${TGTNAME} "Build firmware for \"${TGTNAME}\" (default=yes)" ON)
 	if (BUILD_${TGTNAME})
 		add_f042_target(${TGTNAME})
+	endif()
+endforeach()
+
+foreach (TGTNAME IN LISTS TGTF072_C8_LIST)
+	option(BUILD_${TGTNAME} "Build firmware for \"${TGTNAME}\" (default=yes)" ON)
+	if (BUILD_${TGTNAME})
+		add_f072_c8_target(${TGTNAME})
 	endif()
 endforeach()
 
