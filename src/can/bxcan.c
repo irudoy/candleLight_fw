@@ -220,6 +220,7 @@ void can_drv_disable(struct can_channel *channel)
 {
 	CAN_TypeDef *can = channel->instance;
 
+	can->TSR = CAN_TSR_ABRQ0 | CAN_TSR_ABRQ1 | CAN_TSR_ABRQ2;
 	can->MCR |= CAN_MCR_INRQ;     // send can controller into initialization mode
 }
 

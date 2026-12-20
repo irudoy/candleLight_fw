@@ -106,6 +106,10 @@ void HAL_PCD_SOFCallback(PCD_HandleTypeDef *hpcd)
 
 void HAL_PCD_ResetCallback(PCD_HandleTypeDef *hpcd)
 {
+#if defined(USB)
+	/* Ensure USB low-power/suspend flags are cleared if reset occurs during suspend. */
+	hpcd->Instance->CNTR &= (uint16_t)~(USB_CNTR_LPMODE | USB_CNTR_FSUSP);
+#endif
 	USBD_LL_SetSpeed(hpcd->pData, USBD_SPEED_FULL);
 	USBD_LL_Reset(hpcd->pData);
 }
@@ -145,24 +149,23 @@ USBD_StatusTypeDef USBD_LL_Init(USBD_HandleTypeDef *pdev)
 	hpcd_USB_FS.Init.Sof_enable = DISABLE;
 	hpcd_USB_FS.Init.battery_charging_enable = DISABLE;
 	hpcd_USB_FS.Init.vbus_sensing_enable = DISABLE;
-	hpcd_USB_FS.Init.bulk_doublebuffer_enable = ENABLE;
+	hpcd_USB_FS.Init.bulk_doublebuffer_enable = DISABLE;
 	hpcd_USB_FS.Init.iso_singlebuffer_enable = DISABLE;
 #endif
 	HAL_PCD_Init(&hpcd_USB_FS);
 	/*
 	 * PMA layout
-	 *  0x00 -  0x17 (24 bytes) metadata?
+	 *  0x00 -  0x17 (24 bytes) BTABLE (EP0..EP2)
 	 *  0x18 -  0x57 (64 bytes) EP0 OUT
 	 *  0x58 -  0x97 (64 bytes) EP0 IN
 	 *  0x98 -  0xD7 (64 bytes) EP1 IN
-	 *  0xD8 - 0x157 (128 bytes) EP1 OUT (buffer 1)
-	 * 0x158 - 0x1D7 (128 bytes) EP1 OUT (buffer 2)
+	 *  0xD8 - 0x117 (64 bytes) EP2 OUT (single buffer)
 	 */
 #if defined(USB) || defined(USB_DRD_FS)
 	HAL_PCDEx_PMAConfig(pdev->pData, 0x00,				 PCD_SNG_BUF, 0x18);
 	HAL_PCDEx_PMAConfig(pdev->pData, 0x80,				 PCD_SNG_BUF, 0x58);
 	HAL_PCDEx_PMAConfig(pdev->pData, GSUSB_ENDPOINT_IN,	 PCD_SNG_BUF, 0x98);
-	HAL_PCDEx_PMAConfig(pdev->pData, GSUSB_ENDPOINT_OUT, PCD_DBL_BUF, 0x00D80158);
+	HAL_PCDEx_PMAConfig(pdev->pData, GSUSB_ENDPOINT_OUT, PCD_SNG_BUF, 0xD8);
 #elif defined(USB_OTG_FS)
 	HAL_PCDEx_SetRxFiFo(pdev->pData, USB_RX_FIFO_SIZE); // shared RX FIFO
 	HAL_PCDEx_SetTxFiFo(pdev->pData, 0U, 64U / 4U);     // 0x80, 64 bytes (div by 4 for words)
@@ -224,6 +227,7 @@ USBD_StatusTypeDef USBD_LL_StallEP(USBD_HandleTypeDef *pdev, uint8_t ep_addr)
 USBD_StatusTypeDef USBD_LL_ClearStallEP(USBD_HandleTypeDef *pdev, uint8_t ep_addr)
 {
 	HAL_PCD_EP_ClrStall(pdev->pData, ep_addr);
+	usbd_gs_can_on_clear_stall_ep(pdev, ep_addr);
 
 	return USBD_OK;
 }

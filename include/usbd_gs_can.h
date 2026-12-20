@@ -59,14 +59,10 @@ extern USBD_ClassTypeDef USBD_GS_CAN;
 #define GS_HOST_FRAME_SIZE struct_size((struct gs_host_frame *)NULL, classic_can_ts, 1)
 #endif
 
-// When using double buffer for RX, this needs to be at least 2 to
-// ensure there is always an RX buffer ready to receive the
-// RX frames.
-#if defined(USB) || defined(USB_DRD_FS)
-#define USBD_GS_CAN_RX_BUFFER_COUNT 2
-#else
+// Single-buffered bulk OUT avoids STM32F0/G0 HAL double-buffer DTOG/SW_BUF
+// desync and gives deterministic hardware NAK backpressure.
 #define USBD_GS_CAN_RX_BUFFER_COUNT 1
-#endif
+#define USBD_GS_CAN_RX_POOL_RESERVE 4U
 
 struct gs_host_frame_object {
 	struct list_head list;
@@ -111,6 +107,7 @@ typedef struct usbd_gs_can_handle {
 
 	struct gs_host_frame_object *from_host_buf[USBD_GS_CAN_RX_BUFFER_COUNT];
 	struct gs_host_frame_object *to_host_buf;
+	bool rx_ep_armed;
 
 	can_data_t channels[NUM_CAN_CHANNEL];
 
@@ -126,6 +123,9 @@ typedef struct usbd_gs_can_handle {
 } USBD_GS_CAN_HandleTypeDef __attribute__ ((aligned (4)));
 
 void usbd_gs_can_rearm_rx(USBD_HandleTypeDef *pdev);
+void usbd_gs_can_on_clear_stall_ep(USBD_HandleTypeDef *pdev, uint8_t ep_addr);
+struct gs_host_frame_object *usbd_gs_can_recycle_to_host_locked(USBD_GS_CAN_HandleTypeDef *hcan,
+																bool allow_echo);
 
 void usbd_gs_can_purge_from_host_list_by_channel(USBD_GS_CAN_HandleTypeDef *hcan,
 												 struct can_channel *channel);

@@ -49,20 +49,28 @@ gs_host_frame_object_get_channel(USBD_GS_CAN_HandleTypeDef *hcan,
 
 static inline
 struct gs_host_frame_object *
-gs_host_frame_object_get_locked(USBD_GS_CAN_HandleTypeDef *hcan)
+gs_host_frame_object_get_rx_locked(USBD_GS_CAN_HandleTypeDef *hcan)
 {
-	struct gs_host_frame_object *frame_object;
+	struct gs_host_frame_object *frame_object = NULL;
+	unsigned int free_cnt = 0U;
+	struct list_head *pos;
 
 	bool was_irq_enabled = disable_irq();
-	frame_object = list_first_entry_or_null(&hcan->list_frame_pool,
-											struct gs_host_frame_object,
-											list);
-	if (!frame_object) {
-		restore_irq(was_irq_enabled);
-		return NULL;
+	list_for_each(pos, &hcan->list_frame_pool) {
+		if (++free_cnt > USBD_GS_CAN_RX_POOL_RESERVE) {
+			break;
+		}
 	}
 
-	list_del(&frame_object->list);
+	if (free_cnt > USBD_GS_CAN_RX_POOL_RESERVE) {
+		frame_object = list_first_entry(&hcan->list_frame_pool,
+										struct gs_host_frame_object,
+										list);
+		list_del(&frame_object->list);
+	} else {
+		/* Keep reserve frames for host Bulk OUT; overwrite oldest queued RX frame instead. */
+		frame_object = usbd_gs_can_recycle_to_host_locked(hcan, false);
+	}
 	restore_irq(was_irq_enabled);
 
 	return frame_object;

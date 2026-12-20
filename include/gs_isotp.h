@@ -49,6 +49,8 @@ void gs_isotp_disable(struct usbd_gs_can_handle *hcan,
 					  can_data_t *channel);
 
 void gs_isotp_request_reset(struct gs_isotp_state *st);
+void gs_isotp_on_in_ep_reset(struct gs_isotp_state *st);
+void gs_isotp_on_out_ep_reset(struct usbd_gs_can_handle *hcan, USBD_HandleTypeDef *pdev);
 
 bool gs_isotp_usb_data_out(struct usbd_gs_can_handle *hcan,
 						   USBD_HandleTypeDef *pdev,

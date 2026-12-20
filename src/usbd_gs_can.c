@@ -251,16 +251,90 @@ void usbd_gs_can_purge_to_host_list_by_channel(USBD_GS_CAN_HandleTypeDef *hcan,
 	restore_irq(was_irq_enabled);
 }
 
-static void usbd_gs_can_purge_to_host_buf(USBD_GS_CAN_HandleTypeDef *hcan)
+static void usbd_gs_can_cancel_tx_locked(USBD_GS_CAN_HandleTypeDef *hcan, USBD_HandleTypeDef *pdev)
 {
-	bool was_irq_enabled = disable_irq();
+	if (pdev && pdev->pData) {
+		PCD_HandleTypeDef *hpcd = (PCD_HandleTypeDef *)pdev->pData;
+		uint8_t ep_idx = GSUSB_ENDPOINT_IN & 0x7FU;
+
+		hpcd->IN_ep[ep_idx].xfer_len = 0U;
+		hpcd->IN_ep[ep_idx].xfer_count = 0U;
+#if defined(USB) || defined(USB_DRD_FS)
+		PCD_SET_EP_TX_STATUS(hpcd->Instance, ep_idx, USB_EP_TX_NAK);
+		if (PCD_GET_EP_TX_STATUS(hpcd->Instance, ep_idx) != USB_EP_TX_NAK) {
+			PCD_SET_EP_TX_STATUS(hpcd->Instance, ep_idx, USB_EP_TX_NAK);
+		}
+		PCD_CLEAR_TX_EP_CTR(hpcd->Instance, ep_idx);
+#else
+		USBD_LL_FlushEP(pdev, GSUSB_ENDPOINT_IN);
+#endif
+	}
 
 	if (hcan->to_host_buf) {
 		list_add_tail(&hcan->to_host_buf->list, &hcan->list_frame_pool);
 		hcan->to_host_buf = NULL;
 	}
+}
 
-	restore_irq(was_irq_enabled);
+static void usbd_gs_can_cancel_rx_locked(USBD_GS_CAN_HandleTypeDef *hcan, USBD_HandleTypeDef *pdev)
+{
+	if (pdev && pdev->pData) {
+		PCD_HandleTypeDef *hpcd = (PCD_HandleTypeDef *)pdev->pData;
+		uint8_t ep_idx = GSUSB_ENDPOINT_OUT & 0x7FU;
+
+		hpcd->OUT_ep[ep_idx].xfer_len = 0U;
+		hpcd->OUT_ep[ep_idx].xfer_count = 0U;
+#if defined(USB) || defined(USB_DRD_FS)
+		PCD_SET_EP_RX_STATUS(hpcd->Instance, ep_idx, USB_EP_RX_NAK);
+		if (PCD_GET_EP_RX_STATUS(hpcd->Instance, ep_idx) != USB_EP_RX_NAK) {
+			PCD_SET_EP_RX_STATUS(hpcd->Instance, ep_idx, USB_EP_RX_NAK);
+		}
+		PCD_CLEAR_RX_EP_CTR(hpcd->Instance, ep_idx);
+#endif
+	}
+	hcan->rx_ep_armed = false;
+}
+
+static bool usbd_gs_can_any_channel_enabled(const USBD_GS_CAN_HandleTypeDef *hcan)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(hcan->channels); i++) {
+		if (can_is_enabled(&hcan->channels[i])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+struct gs_host_frame_object *usbd_gs_can_recycle_to_host_locked(USBD_GS_CAN_HandleTypeDef *hcan,
+																bool allow_echo)
+{
+	struct gs_host_frame_object *iter;
+	unsigned int total = 0U;
+
+	/* Prefer dropping the oldest queued CAN RX/error frame so TX echo tracking stays intact. */
+	list_for_each_entry(iter, &hcan->list_to_host, list) {
+		if (iter->frame.echo_id == GS_HOST_FRAME_ECHO_ID_RX) {
+			list_del(&iter->list);
+			return iter;
+		}
+		total++;
+	}
+
+	/* If only TX echoes are queued and the host has stopped draining EP1 IN
+	 * (Linux gs_usb keeps at most 10 echoes in flight), recycle the oldest echo
+	 * so Bulk OUT can never deadlock against an unread Bulk IN endpoint.
+	 */
+	if (allow_echo && total >= 32U) {
+		iter = list_first_entry_or_null(&hcan->list_to_host,
+										struct gs_host_frame_object,
+										list);
+		if (iter) {
+			list_del(&iter->list);
+			return iter;
+		}
+	}
+
+	return NULL;
 }
 
 /*
@@ -276,6 +350,10 @@ static void usbd_gs_can_purge_to_host_buf(USBD_GS_CAN_HandleTypeDef *hcan)
 static inline uint8_t USBD_GS_CAN_PrepareReceive(USBD_HandleTypeDef *pdev)
 {
 	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
+	if (!hcan->from_host_buf[0]) {
+		hcan->rx_ep_armed = false;
+		return USBD_BUSY;
+	}
 	struct gs_host_frame *frame = &hcan->from_host_buf[0]->frame;
 	uint16_t size;
 
@@ -285,14 +363,20 @@ static inline uint8_t USBD_GS_CAN_PrepareReceive(USBD_HandleTypeDef *pdev)
 		size = struct_size(frame, classic_can_ts, 1);
 	}
 
+	hcan->rx_ep_armed = true;
 	return USBD_LL_PrepareReceive(pdev, GSUSB_ENDPOINT_OUT, (uint8_t *)frame, size);
 }
 
 static uint8_t USBD_GS_CAN_Start(USBD_HandleTypeDef *pdev, uint8_t __maybe_unused cfgidx)
 {
-	assert_basic(pdev->pClassData);
+	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
+
+	assert_basic(hcan);
+	hcan->rx_ep_armed = false;
 	USBD_LL_OpenEP(pdev, GSUSB_ENDPOINT_IN,	 USBD_EP_TYPE_BULK, CAN_DATA_MAX_PACKET_SIZE);
+	pdev->ep_in[GSUSB_ENDPOINT_IN & 0xFU].is_used = 1U;
 	USBD_LL_OpenEP(pdev, GSUSB_ENDPOINT_OUT, USBD_EP_TYPE_BULK, CAN_DATA_MAX_PACKET_SIZE);
+	pdev->ep_out[GSUSB_ENDPOINT_OUT & 0xFU].is_used = 1U;
 	/* Always prefill from_host_buf[] before arming EP2 OUT so SET_CONFIGURATION
 	 * during startup or right after USB Reset can never prepare a NULL buffer.
 	 */
@@ -311,11 +395,23 @@ static uint8_t USBD_GS_CAN_DeInit(USBD_HandleTypeDef *pdev, uint8_t __maybe_unus
 	for (unsigned int i = 0; i < ARRAY_SIZE(hcan->channels); i++) {
 		can_disable(hcan, &hcan->channels[i]);
 	}
-	usbd_gs_can_purge_to_host_buf(hcan);
+
+	bool was_irq_enabled = disable_irq();
+	usbd_gs_can_cancel_tx_locked(hcan, pdev);
+	usbd_gs_can_cancel_rx_locked(hcan, pdev);
+	for (unsigned int i = 0; i < ARRAY_SIZE(hcan->from_host_buf); i++) {
+		if (hcan->from_host_buf[i]) {
+			list_add_tail(&hcan->from_host_buf[i]->list, &hcan->list_frame_pool);
+			hcan->from_host_buf[i] = NULL;
+		}
+	}
 	is_usb_suspend_cb = false;
+	restore_irq(was_irq_enabled);
 
 	USBD_LL_CloseEP(pdev, GSUSB_ENDPOINT_IN);
+	pdev->ep_in[GSUSB_ENDPOINT_IN & 0xFU].is_used = 0U;
 	USBD_LL_CloseEP(pdev, GSUSB_ENDPOINT_OUT);
+	pdev->ep_out[GSUSB_ENDPOINT_OUT & 0xFU].is_used = 0U;
 
 	return USBD_OK;
 }
@@ -580,6 +676,8 @@ static uint8_t USBD_GS_CAN_Setup(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef 
 {
 	static uint8_t ifalt = 0;
 
+	is_usb_suspend_cb = false;
+
 	switch (req->bmRequest & USB_REQ_TYPE_MASK) {
 		case USB_REQ_TYPE_CLASS:
 		case USB_REQ_TYPE_VENDOR:
@@ -592,6 +690,17 @@ static uint8_t USBD_GS_CAN_Setup(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef 
 					break;
 
 				case USB_REQ_SET_INTERFACE:
+					if (pdev->dev_state != USBD_STATE_CONFIGURED || req->wValue != 0U) {
+						USBD_CtlError(pdev, req);
+						return USBD_FAIL;
+					}
+					if (LOBYTE(req->wIndex) == 0U) {
+						/* USB 2.0 section 9.4.10: reset interface endpoints and data toggles. */
+						USBD_LL_ClearStallEP(pdev, GSUSB_ENDPOINT_IN);
+						USBD_LL_ClearStallEP(pdev, GSUSB_ENDPOINT_OUT);
+					}
+					break;
+
 				default:
 					break;
 			}
@@ -678,11 +787,21 @@ static uint8_t USBD_GS_CAN_EP0_RxReady(USBD_HandleTypeDef *pdev) {
 #endif
 			if (mode->mode == GS_CAN_MODE_RESET) {
 				can_disable(hcan, channel);
+				if (!usbd_gs_can_any_channel_enabled(hcan)) {
+					bool was_irq_enabled = disable_irq();
+					usbd_gs_can_cancel_tx_locked(hcan, pdev);
+					restore_irq(was_irq_enabled);
+				}
+				usbd_gs_can_rearm_rx(pdev);
 			} else if (mode->mode == GS_CAN_MODE_START) {
 				if (!can_check_feature_ok(channel, mode->feature))
 					goto out_fail;
 
+				if (can_is_enabled(channel)) {
+					usbd_gs_can_purge_from_host_list_by_channel(hcan, channel);
+				}
 				can_enable(channel, mode->feature);
+				usbd_gs_can_rearm_rx(pdev);
 			}
 			break;
 		}
@@ -780,16 +899,12 @@ static uint8_t USBD_GS_CAN_DataIn(USBD_HandleTypeDef *pdev, uint8_t __maybe_unus
 }
 
 // Prefill the buffers from RX from host.
-// Return true if pre-allocated buffer list buffer list
-// was changed and is now ready, meaning and RX can be
-// re-enabled, false otherwise.
+// Return true if all RX buffers are ready, false otherwise.
 // Must be called with IRQ disabled.
 static bool USBD_GS_Prefill_RX_Buffers(USBD_GS_CAN_HandleTypeDef *hcan)
 {
 	unsigned i;
-	bool changed;
 
-	changed = false;
 	for (i = 0; i < ARRAY_SIZE(hcan->from_host_buf); ++i) {
 		if (hcan->from_host_buf[i])
 			continue;
@@ -797,15 +912,16 @@ static bool USBD_GS_Prefill_RX_Buffers(USBD_GS_CAN_HandleTypeDef *hcan)
 		hcan->from_host_buf[i] = list_first_entry_or_null(&hcan->list_frame_pool,
 														  struct gs_host_frame_object,
 														  list);
-		if (!hcan->from_host_buf[i])
-			return false;
-
-		list_del(&hcan->from_host_buf[i]->list);
-
-		changed = true;
+		if (hcan->from_host_buf[i]) {
+			list_del(&hcan->from_host_buf[i]->list);
+		} else {
+			hcan->from_host_buf[i] = usbd_gs_can_recycle_to_host_locked(hcan, true);
+			if (!hcan->from_host_buf[i])
+				return false;
+		}
 	}
 
-	return changed;
+	return true;
 }
 
 // Note that the return value is completely ignored by the stack.
@@ -819,12 +935,9 @@ static uint8_t USBD_GS_CAN_DataOut(USBD_HandleTypeDef *pdev, uint8_t epnum) {
 	}
 #endif
 
+	hcan->rx_ep_armed = false;
+
 	if (!hcan->from_host_buf[0]) {
-#if defined(USB) || defined(USB_DRD_FS)
-		PCD_SET_EP_RX_STATUS(((PCD_HandleTypeDef *)pdev->pData)->Instance,
-							 GSUSB_ENDPOINT_OUT,
-							 USB_EP_RX_NAK);
-#endif
 		return USBD_OK;
 	}
 
@@ -836,7 +949,7 @@ static uint8_t USBD_GS_CAN_DataOut(USBD_HandleTypeDef *pdev, uint8_t epnum) {
 	}
 
 	channel = USBD_GS_CAN_GetChannel(hcan, hcan->from_host_buf[0]->frame.channel);
-	if (!channel) {
+	if (!channel || !can_is_enabled(channel)) {
 		goto out_prepare_receive;
 	}
 
@@ -856,37 +969,17 @@ static uint8_t USBD_GS_CAN_DataOut(USBD_HandleTypeDef *pdev, uint8_t epnum) {
 	hcan->from_host_buf[last] = NULL;
 
 	bool rx_ready = USBD_GS_Prefill_RX_Buffers(hcan);
-
 	if (rx_ready) {
-		restore_irq(was_irq_enabled);
-
-		// All RX buffers are ready. Enable RX.
+		// All RX buffers are ready. Re-enable single-buffered EP2 OUT.
 		USBD_GS_CAN_PrepareReceive(pdev);
-	} else {
-		restore_irq(was_irq_enabled);
-
-#if defined(USB) || defined(USB_DRD_FS)
-		// Not all RX buffers are ready. We got enough in the
-		// pre-allocated reserve to ensure callbacks which are going
-		// to be called due to USB frames being received into double
-		// buffer, but disable further RX. If double buffer not in use,
-		// RX would have already been disabled by USB HW.
-		USBD_GS_CAN_PrepareReceive(pdev);
-		PCD_SET_EP_RX_STATUS(((PCD_HandleTypeDef *)pdev->pData)->Instance,
-							 GSUSB_ENDPOINT_OUT,
-							 USB_EP_RX_NAK);
-#endif
 	}
+	restore_irq(was_irq_enabled);
 	return USBD_OK;
 
 out_prepare_receive:
-	// We can not unconditionally re-enable RX if the pre-allocated
-	// buffers are not fully ready.
-	for (unsigned i = 0; i < ARRAY_SIZE(hcan->from_host_buf); ++i) {
-		if (!hcan->from_host_buf[i])
-			return USBD_OK;
+	if (hcan->from_host_buf[0]) {
+		USBD_GS_CAN_PrepareReceive(pdev);
 	}
-	USBD_GS_CAN_PrepareReceive(pdev);
 
 	return USBD_OK;
 }
@@ -895,6 +988,7 @@ static uint8_t USBD_GS_CAN_SOF(struct _USBD_HandleTypeDef *pdev)
 {
 	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
 
+	is_usb_suspend_cb = false;
 	hcan->sof_timestamp_us = timer_get();
 
 	return USBD_OK;
@@ -981,17 +1075,56 @@ bool USBD_GS_CAN_CustomInterfaceRequest(USBD_HandleTypeDef *pdev, USBD_SetupReqT
 	return USBD_GS_CAN_CustomDeviceRequest(pdev, req);
 }
 
-void usbd_gs_can_rearm_rx(USBD_HandleTypeDef *pdev)
+static void usbd_gs_can_rearm_rx_locked(USBD_HandleTypeDef *pdev)
 {
 	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
 
-	USBD_GS_Prefill_RX_Buffers(hcan);
-	for (unsigned int i = 0; i < ARRAY_SIZE(hcan->from_host_buf); i++) {
-		if (!hcan->from_host_buf[i]) {
+	if (!hcan || pdev->dev_state != USBD_STATE_CONFIGURED || hcan->rx_ep_armed) {
+		return;
+	}
+#ifdef CONFIG_ISOTP
+	if (hcan->isotp.enabled) {
+		return;
+	}
+#endif
+	if (USBD_GS_Prefill_RX_Buffers(hcan)) {
+		USBD_GS_CAN_PrepareReceive(pdev);
+	}
+}
+
+void usbd_gs_can_rearm_rx(USBD_HandleTypeDef *pdev)
+{
+	bool was_irq_enabled = disable_irq();
+	usbd_gs_can_rearm_rx_locked(pdev);
+	restore_irq(was_irq_enabled);
+}
+
+void usbd_gs_can_on_clear_stall_ep(USBD_HandleTypeDef *pdev, uint8_t ep_addr)
+{
+	if (!pdev || !pdev->pClassData) {
+		return;
+	}
+	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
+	bool was_irq_enabled = disable_irq();
+
+	if (ep_addr == GSUSB_ENDPOINT_IN) {
+		usbd_gs_can_cancel_tx_locked(hcan, pdev);
+#ifdef CONFIG_ISOTP
+		gs_isotp_on_in_ep_reset(&hcan->isotp);
+#endif
+	} else if (ep_addr == GSUSB_ENDPOINT_OUT) {
+		usbd_gs_can_cancel_rx_locked(hcan, pdev);
+#ifdef CONFIG_ISOTP
+		if (hcan->isotp.enabled) {
+			gs_isotp_on_out_ep_reset(hcan, pdev);
+			restore_irq(was_irq_enabled);
 			return;
 		}
+#endif
+		usbd_gs_can_rearm_rx_locked(pdev);
 	}
-	USBD_GS_CAN_PrepareReceive(pdev);
+
+	restore_irq(was_irq_enabled);
 }
 
 void USBD_GS_CAN_ReceiveFromHost(USBD_HandleTypeDef *pdev)
@@ -1007,12 +1140,14 @@ void USBD_GS_CAN_ReceiveFromHost(USBD_HandleTypeDef *pdev)
 	}
 #endif
 
-	// Reserve the multiple RX buffers we need to ensure no frame loss
-	// with OUT endpoint double-buffering before (re)starting the RX. */
-	bool rx_ready = USBD_GS_Prefill_RX_Buffers(hcan);
+	if (pdev->dev_state != USBD_STATE_CONFIGURED) {
+		restore_irq(was_irq_enabled);
+		return;
+	}
 
-	if (rx_ready)
+	if (!hcan->rx_ep_armed && USBD_GS_Prefill_RX_Buffers(hcan)) {
 		USBD_GS_CAN_PrepareReceive(pdev);
+	}
 
 	restore_irq(was_irq_enabled);
 }
@@ -1133,7 +1268,10 @@ void USBD_GS_CAN_SuspendCallback(USBD_HandleTypeDef *pdev)
 		can_disable(hcan, channel);
 	}
 
+	bool was_irq_enabled = disable_irq();
+	usbd_gs_can_cancel_tx_locked(hcan, pdev);
 	is_usb_suspend_cb = true;
+	restore_irq(was_irq_enabled);
 }
 
 void USBD_GS_CAN_ResumeCallback(USBD_HandleTypeDef __maybe_unused *pdev)

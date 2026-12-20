@@ -251,6 +251,11 @@ void CAN_SendFrame(USBD_GS_CAN_HandleTypeDef *hcan, can_data_t *channel)
 	list_del(&frame_object->list);
 	restore_irq(was_irq_enabled);
 
+	if (!can_is_enabled(channel)) {
+		list_add_tail_locked(&frame_object->list, &hcan->list_frame_pool);
+		return;
+	}
+
 	struct gs_host_frame *frame = &frame_object->frame;
 
 	if (!can_send(channel, frame)) {
@@ -278,8 +283,16 @@ void CAN_ReceiveFrame(USBD_GS_CAN_HandleTypeDef *hcan, can_data_t *channel)
 		return;
 	}
 
-	frame_object = gs_host_frame_object_get_locked(hcan);
+	frame_object = gs_host_frame_object_get_rx_locked(hcan);
 	if (!frame_object) {
+		/* Drain hardware FIFO even when host IN queue has only TX echoes pending
+		 * so bxCAN FIFO0 does not stay latched in overflow.
+		 */
+		union {
+			uint8_t _buf[GS_HOST_FRAME_SIZE];
+			struct gs_host_frame frame;
+		} __aligned(4) discard;
+		(void)can_receive(channel, &discard.frame);
 		return;
 	}
 
@@ -386,7 +399,7 @@ void can_lec_error_to_frame(struct gs_host_frame *frame, const uint8_t lec)
 
 static void can_handle_bus_error(USBD_GS_CAN_HandleTypeDef *hcan, const struct can_channel *channel)
 {
-	struct gs_host_frame_object *frame_object = gs_host_frame_object_get_locked(hcan);
+	struct gs_host_frame_object *frame_object = gs_host_frame_object_get_rx_locked(hcan);
 	if (!frame_object)
 		return;
 
@@ -426,7 +439,7 @@ void can_schedule_bus_off_recovery(struct can_channel *channel, const uint32_t d
 
 static void can_handle_state_change(USBD_GS_CAN_HandleTypeDef *hcan, struct can_channel *channel)
 {
-	struct gs_host_frame_object *frame_object = gs_host_frame_object_get_locked(hcan);
+	struct gs_host_frame_object *frame_object = gs_host_frame_object_get_rx_locked(hcan);
 	if (!frame_object)
 		return;
 
@@ -468,7 +481,7 @@ static void can_handle_bus_off_recovery(USBD_GS_CAN_HandleTypeDef *hcan, struct 
 
 	channel->bus_off_restart = CAN_CHANNEL_BUS_OFF_RESTART_DISABLED;
 
-	struct gs_host_frame_object *frame_object = gs_host_frame_object_get_locked(hcan);
+	struct gs_host_frame_object *frame_object = gs_host_frame_object_get_rx_locked(hcan);
 	if (!frame_object)
 		return;
 

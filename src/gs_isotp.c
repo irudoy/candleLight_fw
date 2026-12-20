@@ -85,14 +85,15 @@ static void pause_isotp_usb_rx(struct gs_isotp_state *st, USBD_HandleTypeDef *pd
 	PCD_HandleTypeDef *hpcd = (PCD_HandleTypeDef *)pdev->pData;
 	uint8_t ep_idx = GSUSB_ENDPOINT_OUT & 0x7FU;
 
-	/* Reset HAL double-buffer pointer/counts so any already-buffered second PMA packet
-	 * cannot advance xfer_buff past usb_rx_pkt[64] into usb_rx_buf.
-	 */
+	/* Reset HAL pointer/counts and keep EP2 OUT NAK until main loop consumes usb_rx_buf. */
 	hpcd->OUT_ep[ep_idx].xfer_buff = st->usb_rx_pkt;
 	hpcd->OUT_ep[ep_idx].xfer_len = 0U;
 	hpcd->OUT_ep[ep_idx].xfer_count = 0U;
 #if defined(USB) || defined(USB_DRD_FS)
 	PCD_SET_EP_RX_STATUS(hpcd->Instance, ep_idx, USB_EP_RX_NAK);
+	if (PCD_GET_EP_RX_STATUS(hpcd->Instance, ep_idx) != USB_EP_RX_NAK) {
+		PCD_SET_EP_RX_STATUS(hpcd->Instance, ep_idx, USB_EP_RX_NAK);
+	}
 #endif
 }
 
@@ -108,6 +109,9 @@ static void cancel_usb_in_ep(USBD_HandleTypeDef *pdev)
 	hpcd->IN_ep[ep_idx].xfer_count = 0U;
 #if defined(USB) || defined(USB_DRD_FS)
 	PCD_SET_EP_TX_STATUS(hpcd->Instance, ep_idx, USB_EP_TX_NAK);
+	if (PCD_GET_EP_TX_STATUS(hpcd->Instance, ep_idx) != USB_EP_TX_NAK) {
+		PCD_SET_EP_TX_STATUS(hpcd->Instance, ep_idx, USB_EP_TX_NAK);
+	}
 	PCD_CLEAR_TX_EP_CTR(hpcd->Instance, ep_idx);
 #else
 	USBD_LL_FlushEP(pdev, GSUSB_ENDPOINT_IN);
@@ -240,6 +244,7 @@ bool gs_isotp_configure(USBD_GS_CAN_HandleTypeDef *hcan,
 	}
 
 	drain_can_rx(channel);
+	hcan->rx_ep_armed = false;
 	st->enabled = true;
 	arm_isotp_usb_rx(st, pdev);
 
@@ -285,6 +290,7 @@ void gs_isotp_disable(USBD_GS_CAN_HandleTypeDef *hcan,
 	}
 
 	if (pdev) {
+		hcan->rx_ep_armed = false;
 		usbd_gs_can_rearm_rx(pdev);
 	}
 
@@ -298,6 +304,32 @@ void gs_isotp_request_reset(struct gs_isotp_state *st)
 		st->reset_requested = true;
 	}
 	restore_irq(was_irq_enabled);
+}
+
+void gs_isotp_on_in_ep_reset(struct gs_isotp_state *st)
+{
+	if (!st->enabled) {
+		return;
+	}
+	st->usb_tx_busy = false;
+	st->usb_tx_need_zlp = false;
+	st->usb_tx_len = 0U;
+}
+
+void gs_isotp_on_out_ep_reset(USBD_GS_CAN_HandleTypeDef *hcan, USBD_HandleTypeDef *pdev)
+{
+	struct gs_isotp_state *st = &hcan->isotp;
+
+	if (!st->enabled) {
+		return;
+	}
+	if (st->usb_cmd_ready || st->usb_bad_pkt) {
+		pause_isotp_usb_rx(st, pdev);
+		return;
+	}
+	st->usb_rx_pos = 0U;
+	st->usb_rx_expected = 0U;
+	arm_isotp_usb_rx(st, pdev);
 }
 
 bool gs_isotp_usb_data_out(USBD_GS_CAN_HandleTypeDef *hcan,
