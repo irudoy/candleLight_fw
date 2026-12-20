@@ -47,6 +47,38 @@ void initialise_monitor_handles(void);
 static USBD_GS_CAN_HandleTypeDef hGS_CAN;
 static USBD_HandleTypeDef hUSB;
 
+static void watchdog_init(void)
+{
+#if defined(STM32F0) && !defined(CONFIG_SEMIHOSTING)
+	RCC->CSR |= RCC_CSR_LSION;
+	uint32_t start = timer_get();
+	while ((RCC->CSR & RCC_CSR_LSIRDY) == 0U) {
+		if ((uint32_t)(timer_get() - start) >= 5000U) {
+			break;
+		}
+	}
+	/* ~2..3 s timeout across STM32F0 LSI range (30..60 kHz): prescaler /64, reload 1875. */
+	IWDG->KR = 0x0000CCCCU;
+	IWDG->KR = 0x00005555U;
+	IWDG->PR = 0x00000004U;
+	IWDG->RLR = 1875U;
+	start = timer_get();
+	while ((IWDG->SR & (IWDG_SR_PVU | IWDG_SR_RVU)) != 0U) {
+		if ((uint32_t)(timer_get() - start) >= 5000U) {
+			break;
+		}
+	}
+	IWDG->KR = 0x0000AAAAU;
+#endif
+}
+
+static inline void watchdog_reload(void)
+{
+#if defined(STM32F0) && !defined(CONFIG_SEMIHOSTING)
+	IWDG->KR = 0x0000AAAAU;
+#endif
+}
+
 int main(void)
 {
 	if (IS_ENABLED(CONFIG_SEMIHOSTING))
@@ -81,19 +113,22 @@ int main(void)
 		can_disable(&hGS_CAN, channel);
 	}
 
-	USBD_Init(&hUSB, (USBD_DescriptorsTypeDef *)&FS_Desc, DEVICE_FS);
-	USBD_RegisterClass(&hUSB, &USBD_GS_CAN);
-	USBD_GS_CAN_Init(&hGS_CAN, &hUSB);
-	USBD_Start(&hUSB);
-
-	/* nice wake-up pattern */
+	/* nice wake-up pattern before exposing USB so SET_CONFIGURATION never races HAL_Delay() */
 	for (uint8_t j = 0; j < 10; j++) {
 		HAL_GPIO_TogglePin(LEDRX_GPIO_Port, LEDRX_Pin);
 		HAL_Delay(50);
 		HAL_GPIO_TogglePin(LEDTX_GPIO_Port, LEDTX_Pin);
 	}
 
+	USBD_Init(&hUSB, (USBD_DescriptorsTypeDef *)&FS_Desc, DEVICE_FS);
+	USBD_RegisterClass(&hUSB, &USBD_GS_CAN);
+	USBD_GS_CAN_Init(&hGS_CAN, &hUSB);
+	USBD_Start(&hUSB);
+
+	watchdog_init();
+
 	while (1) {
+		watchdog_reload();
 #ifdef CONFIG_ISOTP
 		if (hGS_CAN.isotp.enabled) {
 			gs_isotp_poll(&hGS_CAN, &hUSB);

@@ -47,6 +47,10 @@ void hex32(char *out, uint32_t val)
 }
 
 void assert_failed(void) {
-	/* for now, just halt and trigger debugger (if attached) */
+#ifdef CONFIG_SEMIHOSTING
 	__BKPT(0);
+#else
+	NVIC_SystemReset();
+#endif
+	while (1);
 }

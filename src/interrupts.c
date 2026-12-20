@@ -29,13 +29,21 @@ THE SOFTWARE.
 
 void NMI_Handler(void)
 {
+#ifdef CONFIG_SEMIHOSTING
 	__asm__ ("BKPT");
+#else
+	NVIC_SystemReset();
+#endif
 	while (1);
 }
 
 void HardFault_Handler(void)
 {
+#ifdef CONFIG_SEMIHOSTING
 	__asm__ ("BKPT");
+#else
+	NVIC_SystemReset();
+#endif
 	while (1);
 }
 
@@ -53,7 +61,11 @@ void USB_Handler(void)
 
 void Default_Handler(void)
 {
+#ifdef CONFIG_SEMIHOSTING
 	__asm__ ("BKPT");
+#else
+	NVIC_SystemReset();
+#endif
 	while (1);
 }
 

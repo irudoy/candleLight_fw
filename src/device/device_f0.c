@@ -32,14 +32,24 @@ void device_can_init(can_data_t *channel, const struct board_channel_config *cha
 {
 	__HAL_RCC_CAN1_CLK_ENABLE();
 
-	GPIO_InitTypeDef itd = {
-		.Pin = GPIO_PIN_8 | GPIO_PIN_9,
+	/* Enable pull-up on PB8 (CAN_RX) so an unpowered/floating transceiver reads recessive. */
+	GPIO_InitTypeDef rx_itd = {
+		.Pin = GPIO_PIN_8,
+		.Mode = GPIO_MODE_AF_PP,
+		.Pull = GPIO_PULLUP,
+		.Speed = GPIO_SPEED_FREQ_HIGH,
+		.Alternate = GPIO_AF4_CAN,
+	};
+	HAL_GPIO_Init(GPIOB, &rx_itd);
+
+	GPIO_InitTypeDef tx_itd = {
+		.Pin = GPIO_PIN_9,
 		.Mode = GPIO_MODE_AF_PP,
 		.Pull = GPIO_NOPULL,
 		.Speed = GPIO_SPEED_FREQ_HIGH,
 		.Alternate = GPIO_AF4_CAN,
 	};
-	HAL_GPIO_Init(GPIOB, &itd);
+	HAL_GPIO_Init(GPIOB, &tx_itd);
 
 	channel->instance = channel_config->interface;
 }

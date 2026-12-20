@@ -134,10 +134,12 @@ static void gs_isotp_handle_bus_off(struct gs_isotp_state *st, can_data_t *chann
 		time_after(HAL_GetTick(), channel->bus_off_restart)) {
 		can_drv_handle_bus_off_recovery(channel);
 		channel->bus_off_restart = CAN_CHANNEL_BUS_OFF_RESTART_DISABLED;
-		if ((st->engine.cfg.flags & GS_ISOTP_CFG_HW_FILTER) != 0U) {
+		bool was_irq_enabled = disable_irq();
+		if (st->enabled && (st->engine.cfg.flags & GS_ISOTP_CFG_HW_FILTER) != 0U) {
 			bool is_ext = (st->engine.cfg.flags & GS_ISOTP_CFG_EXTENDED_ID) != 0U;
 			can_drv_set_isotp_filter(channel, st->engine.cfg.rx_id, is_ext);
 		}
+		restore_irq(was_irq_enabled);
 	}
 }
 
@@ -482,9 +484,6 @@ void gs_isotp_poll(USBD_GS_CAN_HandleTypeDef *hcan, USBD_HandleTypeDef *pdev)
 	/* Drive STmin pacing and N_Bs / N_Cr / response timeouts. */
 	isotp_engine_poll(&st->engine);
 
-	/* Keep CAN error state fresh and recover from Bus-Off if needed. */
-	gs_isotp_handle_bus_off(st, channel);
-
 	/* Emit completed response PDU to host and re-arm EP2 OUT for next request. */
 	if (isotp_engine_is_done(&st->engine) && !st->usb_tx_busy) {
 		uint8_t status = st->engine.status;
@@ -507,6 +506,11 @@ void gs_isotp_poll(USBD_GS_CAN_HandleTypeDef *hcan, USBD_HandleTypeDef *pdev)
 	}
 
 	restore_irq(was_irq_enabled);
+
+	/* Keep CAN error state fresh and recover from Bus-Off with IRQs enabled so USB stays responsive. */
+	if (st->enabled) {
+		gs_isotp_handle_bus_off(st, channel);
+	}
 }
 
 #endif /* CONFIG_ISOTP */

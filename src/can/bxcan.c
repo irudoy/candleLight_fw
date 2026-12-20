@@ -141,6 +141,32 @@ static bool can_apply_filter(const can_data_t *channel)
 	return true;
 }
 
+#define BXCAN_MODE_TIMEOUT_US 20000U
+
+static bool bxcan_wait_flag_set(volatile const uint32_t *reg, uint32_t mask)
+{
+	uint32_t start = timer_get();
+
+	while ((*reg & mask) == 0U) {
+		if ((uint32_t)(timer_get() - start) >= BXCAN_MODE_TIMEOUT_US) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool bxcan_wait_flag_clear(volatile const uint32_t *reg, uint32_t mask)
+{
+	uint32_t start = timer_get();
+
+	while ((*reg & mask) != 0U) {
+		if ((uint32_t)(timer_get() - start) >= BXCAN_MODE_TIMEOUT_US) {
+			return false;
+		}
+	}
+	return true;
+}
+
 void can_drv_enable(struct can_channel *channel)
 {
 	const uint32_t feature = channel->feature;
@@ -165,16 +191,18 @@ void can_drv_enable(struct can_channel *channel)
 		btr |= CAN_MODE_LOOPBACK;
 	}
 
-	// Reset CAN peripheral
+	// Reset CAN peripheral (bounded waits so a stuck CAN_RX line can never lock USB ISR)
 	can->MCR |= CAN_MCR_RESET;
-	while ((can->MCR & CAN_MCR_RESET) != 0);        // reset bit is set to zero after reset
-	while ((can->MSR & CAN_MSR_SLAK) == 0);         // should be in sleep mode after reset
+	(void)bxcan_wait_flag_clear(&can->MCR, CAN_MCR_RESET);
+	(void)bxcan_wait_flag_set(&can->MSR, CAN_MSR_SLAK);
 
-	// Completely reset while being of the bus
+	// Completely reset while being off the bus
 	rcc_reset(can);
 
 	can->MCR |= CAN_MCR_INRQ;
-	while ((can->MSR & CAN_MSR_INAK) == 0);
+	if (!bxcan_wait_flag_set(&can->MSR, CAN_MSR_INAK)) {
+		return;
+	}
 
 	can->MCR = mcr;
 	can->BTR = btr;
@@ -182,7 +210,10 @@ void can_drv_enable(struct can_channel *channel)
 	can_apply_filter(channel);
 
 	can->MCR &= ~CAN_MCR_INRQ;
-	while ((can->MSR & CAN_MSR_INAK) != 0);
+	/* Leaving INRQ waits for 11 consecutive recessive bits on CAN_RX; bound wait
+	 * so USB_Handler never deadlocks if the transceiver/bus holds CAN_RX dominant.
+	 */
+	(void)bxcan_wait_flag_clear(&can->MSR, CAN_MSR_INAK);
 }
 
 void can_drv_disable(struct can_channel *channel)

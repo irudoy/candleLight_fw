@@ -293,7 +293,10 @@ static uint8_t USBD_GS_CAN_Start(USBD_HandleTypeDef *pdev, uint8_t __maybe_unuse
 	assert_basic(pdev->pClassData);
 	USBD_LL_OpenEP(pdev, GSUSB_ENDPOINT_IN,	 USBD_EP_TYPE_BULK, CAN_DATA_MAX_PACKET_SIZE);
 	USBD_LL_OpenEP(pdev, GSUSB_ENDPOINT_OUT, USBD_EP_TYPE_BULK, CAN_DATA_MAX_PACKET_SIZE);
-	USBD_GS_CAN_PrepareReceive(pdev);
+	/* Always prefill from_host_buf[] before arming EP2 OUT so SET_CONFIGURATION
+	 * during startup or right after USB Reset can never prepare a NULL buffer.
+	 */
+	usbd_gs_can_rearm_rx(pdev);
 
 	return USBD_OK;
 }
@@ -305,6 +308,9 @@ static uint8_t USBD_GS_CAN_DeInit(USBD_HandleTypeDef *pdev, uint8_t __maybe_unus
 #ifdef CONFIG_ISOTP
 	gs_isotp_disable(hcan, NULL, NULL);
 #endif
+	for (unsigned int i = 0; i < ARRAY_SIZE(hcan->channels); i++) {
+		can_disable(hcan, &hcan->channels[i]);
+	}
 	usbd_gs_can_purge_to_host_buf(hcan);
 	is_usb_suspend_cb = false;
 
@@ -813,8 +819,14 @@ static uint8_t USBD_GS_CAN_DataOut(USBD_HandleTypeDef *pdev, uint8_t epnum) {
 	}
 #endif
 
-	/* If we do not have a valid incoming frame pointer, something broke. */
-	assert_basic(hcan->from_host_buf[0]);
+	if (!hcan->from_host_buf[0]) {
+#if defined(USB) || defined(USB_DRD_FS)
+		PCD_SET_EP_RX_STATUS(((PCD_HandleTypeDef *)pdev->pData)->Instance,
+							 GSUSB_ENDPOINT_OUT,
+							 USB_EP_RX_NAK);
+#endif
+		return USBD_OK;
+	}
 
 	uint32_t rxlen = USBD_LL_GetRxDataSize(pdev, epnum);
 	if (rxlen < (struct_size(&hcan->from_host_buf[0]->frame, classic_can, 1))) {
