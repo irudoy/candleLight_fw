@@ -88,6 +88,12 @@
  * - struct gs_device_bus_off_recovery
  */
 #define GS_CAN_FEATURE_BUS_OFF_RECOVERY					  (1<<18)
+/* Opt-in adaptive Bulk IN frame coalescing: pack consecutive fixed-size
+ * classic gs_host_frame records into a single Bulk IN transfer (always
+ * ending with a short USB packet, never on an exact wMaxPacketSize multiple).
+ * Mutually exclusive with GS_CAN_FEATURE_PAD_PKTS_TO_MAX_PKT_SIZE.
+ */
+#define GS_CAN_FEATURE_BATCH_RX							  (1U<<24)
 
 #define GS_CAN_FLAG_OVERFLOW							  (1<<0)
 #define GS_CAN_FLAG_FD									  (1<<1) /* is a CAN-FD frame */

@@ -64,6 +64,12 @@ extern USBD_ClassTypeDef USBD_GS_CAN;
 #define USBD_GS_CAN_RX_BUFFER_COUNT 1
 #define USBD_GS_CAN_RX_POOL_RESERVE 4U
 
+#if defined(STM32F042x6)
+#define USBD_GS_CAN_BATCH_TX_BUF_SIZE 256U
+#else
+#define USBD_GS_CAN_BATCH_TX_BUF_SIZE 512U
+#endif
+
 struct gs_host_frame_object {
 	struct list_head list;
 	union {
@@ -107,7 +113,9 @@ typedef struct usbd_gs_can_handle {
 
 	struct gs_host_frame_object *from_host_buf[USBD_GS_CAN_RX_BUFFER_COUNT];
 	struct gs_host_frame_object *to_host_buf;
+	bool tx_in_busy;
 	bool rx_ep_armed;
+	uint8_t batch_tx_buf[USBD_GS_CAN_BATCH_TX_BUF_SIZE] __aligned(4);
 
 	can_data_t channels[NUM_CAN_CHANNEL];
 

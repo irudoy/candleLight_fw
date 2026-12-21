@@ -274,6 +274,7 @@ static void usbd_gs_can_cancel_tx_locked(USBD_GS_CAN_HandleTypeDef *hcan, USBD_H
 		list_add_tail(&hcan->to_host_buf->list, &hcan->list_frame_pool);
 		hcan->to_host_buf = NULL;
 	}
+	hcan->tx_in_busy = false;
 }
 
 static void usbd_gs_can_cancel_rx_locked(USBD_GS_CAN_HandleTypeDef *hcan, USBD_HandleTypeDef *pdev)
@@ -893,6 +894,7 @@ static uint8_t USBD_GS_CAN_DataIn(USBD_HandleTypeDef *pdev, uint8_t __maybe_unus
 		list_add_tail(&hcan->to_host_buf->list, &hcan->list_frame_pool);
 		hcan->to_host_buf = NULL;
 	}
+	hcan->tx_in_busy = false;
 	restore_irq(was_irq_enabled);
 
 	return USBD_OK;
@@ -1162,6 +1164,37 @@ static uint8_t USBD_GS_CAN_Transmit(USBD_HandleTypeDef *pdev, uint8_t *buf, uint
 	}
 }
 
+static size_t usbd_gs_can_frame_wire_len(const can_data_t *channel,
+										 const struct gs_host_frame *frame)
+{
+	if (IS_ENABLED(CONFIG_CANFD) &&
+		frame->flags & GS_CAN_FLAG_FD) {
+		if (channel->feature & GS_CAN_FEATURE_HW_TIMESTAMP) {
+			return struct_size(frame, canfd_ts, 1);
+		}
+		return struct_size(frame, canfd, 1);
+	}
+	if (channel->feature & GS_CAN_FEATURE_HW_TIMESTAMP) {
+		return struct_size(frame, classic_can_ts, 1);
+	}
+	return struct_size(frame, classic_can, 1);
+}
+
+static bool usbd_gs_can_frame_batchable(const can_data_t *channel,
+										const struct gs_host_frame *frame)
+{
+	if ((channel->feature & GS_CAN_FEATURE_BATCH_RX) == 0U) {
+		return false;
+	}
+	if ((channel->feature & GS_CAN_FEATURE_PAD_PKTS_TO_MAX_PKT_SIZE) != 0U) {
+		return false;
+	}
+	if (IS_ENABLED(CONFIG_CANFD) && (frame->flags & GS_CAN_FLAG_FD)) {
+		return false;
+	}
+	return true;
+}
+
 static uint8_t USBD_GS_CAN_SendFrame(USBD_HandleTypeDef *pdev,
 									 struct gs_host_frame_object *frame_object)
 {
@@ -1170,22 +1203,7 @@ static uint8_t USBD_GS_CAN_SendFrame(USBD_HandleTypeDef *pdev,
 	const struct gs_host_frame *frame = &frame_object->frame;
 	uint8_t buf[CAN_DATA_MAX_PACKET_SIZE];
 	uint8_t *send_addr;
-	size_t len;
-
-	if (IS_ENABLED(CONFIG_CANFD) &&
-		frame->flags & GS_CAN_FLAG_FD) {
-		if (channel->feature & GS_CAN_FEATURE_HW_TIMESTAMP) {
-			len = struct_size(frame, canfd_ts, 1);
-		} else {
-			len = struct_size(frame, canfd, 1);
-		}
-	} else {
-		if (channel->feature & GS_CAN_FEATURE_HW_TIMESTAMP) {
-			len = struct_size(frame, classic_can_ts, 1);
-		} else {
-			len = struct_size(frame, classic_can, 1);
-		}
-	}
+	size_t len = usbd_gs_can_frame_wire_len(channel, frame);
 
 	send_addr = (uint8_t *)frame;
 
@@ -1223,25 +1241,74 @@ void USBD_GS_CAN_SendToHost(USBD_HandleTypeDef *pdev)
 		return;
 	}
 #endif
-	if (hcan->to_host_buf) {
+	if (hcan->tx_in_busy || hcan->to_host_buf) {
 		restore_irq(was_irq_enabled);
 		return;
 	}
 
-	hcan->to_host_buf = list_first_entry_or_null(&hcan->list_to_host,
-												 struct gs_host_frame_object,
-												 list);
-	if (!hcan->to_host_buf) {
+	struct gs_host_frame_object *first = list_first_entry_or_null(&hcan->list_to_host,
+																  struct gs_host_frame_object,
+																  list);
+	if (!first) {
 		restore_irq(was_irq_enabled);
 		return;
 	}
 
+	const can_data_t *first_ch = gs_host_frame_object_get_channel(hcan, first);
+	if (usbd_gs_can_frame_batchable(first_ch, &first->frame)) {
+		size_t frame_len = usbd_gs_can_frame_wire_len(first_ch, &first->frame);
+		unsigned int max_frames = USBD_GS_CAN_BATCH_TX_BUF_SIZE / (unsigned int)frame_len;
+		unsigned int count = 0U;
+		struct gs_host_frame_object *iter;
+
+		list_for_each_entry(iter, &hcan->list_to_host, list) {
+			if (count >= max_frames) {
+				break;
+			}
+			const can_data_t *ch = gs_host_frame_object_get_channel(hcan, iter);
+			if (!usbd_gs_can_frame_batchable(ch, &iter->frame) ||
+				usbd_gs_can_frame_wire_len(ch, &iter->frame) != frame_len) {
+				break;
+			}
+			count++;
+		}
+
+		/* Never end a batch on an exact wMaxPacketSize multiple so the host
+		 * Bulk IN URB always completes immediately on a short packet (no ZLP).
+		 */
+		if (count > 1U && (((count * frame_len) % CAN_DATA_MAX_PACKET_SIZE) == 0U)) {
+			count--;
+		}
+
+		size_t offset = 0U;
+		for (unsigned int i = 0U; i < count; i++) {
+			struct gs_host_frame_object *obj = list_first_entry(&hcan->list_to_host,
+																struct gs_host_frame_object,
+																list);
+			list_del(&obj->list);
+			memcpy(hcan->batch_tx_buf + offset, &obj->frame, frame_len);
+			offset += frame_len;
+			list_add_tail(&obj->list, &hcan->list_frame_pool);
+		}
+
+		hcan->tx_in_busy = true;
+		uint8_t result = USBD_GS_CAN_Transmit(pdev, hcan->batch_tx_buf, (uint16_t)offset);
+		if (result != USBD_OK) {
+			hcan->tx_in_busy = false;
+		}
+		restore_irq(was_irq_enabled);
+		return;
+	}
+
+	hcan->to_host_buf = first;
 	list_del(&hcan->to_host_buf->list);
 
+	hcan->tx_in_busy = true;
 	uint8_t result = USBD_GS_CAN_SendFrame(pdev, hcan->to_host_buf);
 	if (result != USBD_OK && hcan->to_host_buf) {
 		list_add_tail(&hcan->to_host_buf->list, &hcan->list_frame_pool);
 		hcan->to_host_buf = NULL;
+		hcan->tx_in_busy = false;
 	}
 	restore_irq(was_irq_enabled);
 }

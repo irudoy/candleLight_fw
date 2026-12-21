@@ -216,6 +216,7 @@ bool gs_isotp_configure(USBD_GS_CAN_HandleTypeDef *hcan,
 		list_add_tail(&hcan->to_host_buf->list, &hcan->list_frame_pool);
 		hcan->to_host_buf = NULL;
 	}
+	hcan->tx_in_busy = false;
 
 	st->channel_nr = can_channel_get_nr(channel);
 	st->reset_requested = false;

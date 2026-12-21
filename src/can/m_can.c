@@ -52,6 +52,7 @@ const struct gs_device_bt_const CAN_btconst = {
 		(IS_ENABLED(CONFIG_CANFD) ?
 		 GS_CAN_FEATURE_TDC : 0) |
 		GS_CAN_FEATURE_BUS_OFF_RECOVERY |
+		GS_CAN_FEATURE_BATCH_RX |
 		0,
 	.fclk_can = CAN_CLOCK_SPEED,
 	.btc = {
@@ -82,6 +83,7 @@ const struct gs_device_bt_const_extended CAN_btconst_ext = {
 		(IS_ENABLED(CONFIG_CANFD) ?
 		 GS_CAN_FEATURE_TDC : 0) |
 		GS_CAN_FEATURE_BUS_OFF_RECOVERY |
+		GS_CAN_FEATURE_BATCH_RX |
 		0,
 	.fclk_can = CAN_CLOCK_SPEED,
 	.btc = {
