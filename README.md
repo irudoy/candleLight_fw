@@ -24,6 +24,34 @@ Beware also the smaller packages in the F042 series which map a USB and CAN_TX s
 This implements the interface of the mainline linux gs_usb kernel module and
 works out-of-the-box with linux distros packaging this module, e.g. Ubuntu.
 
+## Fork extensions
+
+This fork stays compatible with mainline `gs_usb` hosts (`1D50:606F`, DFU
+runtime, WinUSB WCID) and adds:
+
+- **`canable_f072` board target:** `STM32F072C8T6` (CANable V1.0 Nano) with
+  active-low `PA0`/`PA1` status LEDs.
+- **Hardware ISO 15765-2 offload (`0x50..0x52`):** vendor control requests
+  `GS_USB_BREQ_ISOTP_INFO` (`0x50`), `GS_USB_BREQ_ISOTP_CONFIG` (`0x51`), and
+  `GS_USB_BREQ_ISOTP_RESET` (`0x52`) move `FF`/`CF`/`FC` turnarounds onto the
+  MCU with a narrow bxCAN filter on the configured `rx_id` and automatic return
+  to normal `gs_usb` mode on close/reset (`test/test_isotp_engine.c`).
+- **Opt-in adaptive Bulk IN batching (`GS_CAN_FEATURE_BATCH_RX = 1 << 24`):**
+  advertised in `BT_CONST` features and enabled only when requested in
+  `GS_USB_BREQ_MODE`. Packs queued `gs_host_frame` records into a single Bulk
+  IN transfer (up to 504 B on F072 / 240 B on F042x6, avoiding exact
+  `CAN_DATA_MAX_PACKET_SIZE` multiples: 32 B classic CAN, 64 B CAN-FD) with
+  zero added delay when a single frame is pending.
+  Unmodified hosts do not set the flag and receive standard single-frame
+  transfers.
+- **USB/bxCAN reliability hardening:** `USB_REQ_SET_INTERFACE` clears Bulk
+  IN/OUT stalls and resets endpoint data toggles (`DATA0`) without stopping
+  CAN; Bulk IN/OUT and frame-pool deadlock guards; hardened USB reset handling;
+  independent watchdog (`IWDG`).
+- **Companion Python host driver:** [`nulz-org/gs-usb`](https://github.com/nulz-org/gs-usb)
+  (pure-Python `pyusb` driver supporting `GS_CAN_FEATURE_BATCH_RX`, hardware
+  ISO-TP, and macOS/VirtualHere recovery).
+
 ## Limitations
 
 STM32G0B1-based devices are not yet supported by the mainline
